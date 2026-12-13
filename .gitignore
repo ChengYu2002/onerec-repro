@@ -1,0 +1,24 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+*.egg-info/
+/.venv/
+/.pytest_cache/
+/.ruff_cache/
+/.uv-cache/
+/build/
+/dist/
+/.env
+/.env.*
+!/.env.example
+
+# Local reference screenshots
+/docs/0e91adf7ba4734bbb9ed848d3055c484.jpg
+/docs/41ef9be33f42c5cea62090f6821e5af5.jpg
+
+/data/
+/artifacts/
+/checkpoints/
+/runs/
+/wandb/
+*.log
