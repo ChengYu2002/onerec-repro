@@ -1,0 +1,42 @@
+# 跑的就是 AGENTS.md 里那两条命令：make lint 和 make test。
+# 作用不是「多一个绿勾」，而是挡住「改动把原本有效的测试弄坏了还没人发现」——
+# D2 已经有过两次「测试绿着但没有判别力」，往后 src/onerec/data/ 只会被越叠越多的东西依赖。
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# 同一分支上只保留最新一次运行，省掉连续 push 时的排队。
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    # uv.lock 里有 43 个 nvidia 包：Linux 上 `uv sync` 会把整套 CUDA 轮子拉下来
+    # （首次约几 GB，之后命中缓存）。这是和 H800 上一致的那份依赖，所以不改 lock
+    # 去换一个 CPU-only 的 torch——宁可慢一点，也不要让 CI 装的和训练机装的不是同一套。
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install Python
+        run: uv python install 3.11
+
+      - name: Sync dependencies
+        run: make setup
+
+      - name: Lint
+        run: make lint
+
+      - name: Test
+        run: make test
