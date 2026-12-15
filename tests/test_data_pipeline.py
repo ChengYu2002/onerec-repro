@@ -16,8 +16,10 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 import pytest
+import yaml
 
-from onerec.data.build_events import build_events, load_events
+from onerec.data.build_events import build_events, load_events, parse_weeks
+from onerec.data.build_events import main as cli_main
 from onerec.data.config import DataConfig
 from onerec.data.gpu_store import EventStore, estimate_bytes
 from onerec.data.labels import compute_labels
@@ -619,3 +621,111 @@ def test_default_requires_every_expected_week(dataset, tmp_path, config):
     """
     with pytest.raises(ValueError, match="week_04"):
         build_events(dataset, "ur0.01", tmp_path / "out", config=config)
+
+
+def test_week_spec_is_parsed_and_normalised():
+    """--weeks 接受单周、区间和逗号组合，去重并升序。"""
+    assert parse_weeks("3") == [3]
+    assert parse_weeks("0-3") == [0, 1, 2, 3]
+    assert parse_weeks("0-1,5") == [0, 1, 5]
+    assert parse_weeks("5, 0-1 ,5") == [0, 1, 5]
+    for bad in ("", "a", "0-", "3-1", "1--2", "-1"):
+        with pytest.raises(ValueError):
+            parse_weeks(bad)
+
+
+def write_config(tmp_path, config):
+    path = tmp_path / "data.yaml"
+    path.write_text(yaml.safe_dump(config.as_dict()), encoding="utf-8")
+    return path
+
+
+def test_cli_builds_the_artifact(dataset, tmp_path, config, monkeypatch, capsys):
+    """一条命令产出事件流，并把 manifest 的要点打到 stdout。"""
+    monkeypatch.setenv("VK_LSVD_DIR", str(dataset))
+    out = tmp_path / "events"
+    code = cli_main(
+        [
+            "--config",
+            str(write_config(tmp_path, config)),
+            "--output",
+            str(out),
+            "--weeks",
+            "0-3",
+        ]
+    )
+    assert code == 0
+    assert (out / "manifest.json").exists()
+    assert "27" in capsys.readouterr().out  # rows_total
+    assert load_events(out).week.max() == 3
+
+
+def test_cli_refuses_the_test_week(dataset, tmp_path, config, monkeypatch, capsys):
+    """不变量 3：测试周只能走 scripts/final_eval.sh，预处理入口必须挡住它。
+
+    回归测试：入口脚本是最容易把 `--weeks 0-25` 顺手敲进去的地方。
+    """
+    monkeypatch.setenv("VK_LSVD_DIR", str(dataset))
+    code = cli_main(
+        [
+            "--config",
+            str(write_config(tmp_path, config)),
+            "--output",
+            str(tmp_path / "events"),
+            "--weeks",
+            f"0-{TEST_WEEK}",
+        ]
+    )
+    assert code == 2
+    assert str(TEST_WEEK) in capsys.readouterr().err
+    assert not (tmp_path / "events").exists()
+
+
+def test_cli_requires_the_data_dir(tmp_path, config, monkeypatch, capsys):
+    """VK_LSVD_DIR 没设就报错，不去猜一个默认路径（AGENTS.md 数据位置）。"""
+    monkeypatch.delenv("VK_LSVD_DIR", raising=False)
+    with pytest.raises(SystemExit):
+        cli_main(["--config", str(write_config(tmp_path, config))])
+    assert "VK_LSVD_DIR" in capsys.readouterr().err
+
+
+def test_cli_reuses_a_matching_artifact(dataset, tmp_path, config, monkeypatch, capsys):
+    """重复执行不重算：指纹一致时直接复用，并说清楚是复用。"""
+    monkeypatch.setenv("VK_LSVD_DIR", str(dataset))
+    argv = [
+        "--config",
+        str(write_config(tmp_path, config)),
+        "--output",
+        str(tmp_path / "events"),
+        "--weeks",
+        "0-3",
+    ]
+    assert cli_main(argv) == 0
+    capsys.readouterr()
+    assert cli_main(argv) == 0
+    assert "复用" in capsys.readouterr().out
+
+
+def test_output_is_checked_before_scanning(dataset, tmp_path, config, monkeypatch):
+    """产物路径写不出去时，要在扫描之前就报错。
+
+    回归测试：实跑时 `--output /dev/null/nope` 先把真实数据全量排了一遍，
+    最后才在 rename 那一步失败。全量是 3.76 亿行的全局排序，一个打错的路径
+    不该在一小时之后才报出来。
+    """
+    import onerec.data.build_events as module
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("在确认产物路径之前就开始扫描了")
+
+    monkeypatch.setattr(module, "scan_week", forbidden)
+    blocker = tmp_path / "blocker"
+    blocker.write_text("不是目录")
+    with pytest.raises((ValueError, OSError)):
+        build_events(
+            dataset,
+            "ur0.01",
+            blocker / "events",
+            config=config,
+            weeks=FIXTURE_WEEKS,
+        )

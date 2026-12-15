@@ -20,6 +20,7 @@ from tempfile import mkdtemp
 import numpy as np
 import polars as pl
 
+from onerec.data.config import DataConfig
 from onerec.data.splits import assert_week_allowed, readable_weeks, week_directory
 
 # 位序固定并写进 manifest，下游按名字取位，不按字面顺序猜。
@@ -166,6 +167,16 @@ def build_events(root, subset, output, *, config, weeks=None):
     返回 manifest（dict）。中断不会留下半份产物：先写临时目录，再原子 rename。
     """
     output = Path(output)
+    # 先确认产物写得出去，再开始扫描。全量是 3.76 亿行的全局排序，一个打错的
+    # --output 不该在一小时之后才报出来；而且临时目录就建在 output.parent 下，
+    # 它不可写的话最后一步必然失败。
+    if output.exists() and not output.is_dir():
+        raise ValueError(f"{output}: 产物路径已存在且不是目录")
+    try:
+        output.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise ValueError(f"{output}: 产物目录建不出来（{error}）") from error
+
     paths = week_paths(root, subset, weeks)
     if not paths:
         raise ValueError(f"{root}: 没有可读的周文件")
@@ -255,3 +266,81 @@ def load_events(path):
     manifest = json.loads((path / MANIFEST).read_text())
     arrays = {name: np.load(path / f"{name}.npy") for name in ARRAYS}
     return Events(**arrays, manifest=manifest)
+
+
+def parse_weeks(spec):
+    """把 `0-3`、`0,2,5`、`0-1,5` 解析成升序去重的周列表。
+
+    不在这里判断周是否可读——那是 `splits.assert_week_allowed` 的职责，
+    入口脚本只负责把人写的区间变成整数。
+    """
+    weeks = set()
+    for part in str(spec).split(","):
+        part = part.strip()
+        if not part:
+            raise ValueError(f"--weeks 片段为空：{spec!r}")
+        if "-" in part:
+            start, _, stop = part.partition("-")
+            if not start.strip().isdigit() or not stop.strip().isdigit():
+                raise ValueError(f"--weeks 区间写法应为 `起-止`，收到 {part!r}")
+            first, last = int(start), int(stop)
+            if first > last:
+                raise ValueError(f"--weeks 区间 {part!r} 的起点大于终点")
+            weeks.update(range(first, last + 1))
+        elif part.isdigit():
+            weeks.add(int(part))
+        else:
+            raise ValueError(f"--weeks 只接受数字与区间，收到 {part!r}")
+    return sorted(weeks)
+
+
+def main(argv=None):
+    """全量预处理入口。参见 `scripts/build_events.sh`。
+
+    刻意不提供 `--resume`：事件流要对全部事件做一次全局排序，没有可续的中间态。
+    代价换成了幂等——产物先写临时目录再原子 rename，中断不留半份；指纹一致时
+    重跑直接复用（AGENTS.md 不变量 6 针对的是训练脚本，这里记在设计文档 §4.1）。
+    """
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(description="产出 GPU 常驻事件流")
+    parser.add_argument("--config", type=Path, default=Path("configs/data/ur001.yaml"))
+    parser.add_argument("--output", type=Path, default=Path("artifacts/events"))
+    parser.add_argument(
+        "--weeks",
+        default=None,
+        help="只读这些周，如 `0-3` 或 `0,2,5`；缺省读全部可读周（不含测试周）",
+    )
+    args = parser.parse_args(argv)
+    root = os.environ.get("VK_LSVD_DIR")
+    if not root:
+        parser.error("请设置 VK_LSVD_DIR 指向 VK-LSVD 数据目录")
+
+    try:
+        config = DataConfig.load(args.config)
+        weeks = parse_weeks(args.weeks) if args.weeks else None
+        manifest = build_events(
+            Path(root), config.subset, args.output, config=config, weeks=weeks
+        )
+    except (ValueError, KeyError, OSError, pl.exceptions.PolarsError) as error:
+        print(f"事件流构建失败：{error}", file=sys.stderr)
+        return 2
+
+    status = "复用已有产物" if manifest["reused"] else "新建产物"
+    print(f"{status}：{args.output}")
+    print(
+        f"  周 {len(manifest['weeks_read'])} 个"
+        f"，事件 {manifest['rows_total']}（feed {manifest['rows_feed']}）"
+        f"，用户 {manifest['users']}，item {manifest['items']}"
+    )
+    print(
+        f"  伪 session {manifest['requests']}"
+        f"（不足 {config.request_size} 条的 {manifest['short_requests']} 个）"
+        f"，配置指纹 {manifest['fingerprint']['config']}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
