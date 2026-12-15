@@ -1,6 +1,6 @@
 # D2 数据管线：把 3.76 亿条曝光变成无穿越、可复现、能高速采样的训练底座
 
-状态：设计已确认
+状态：已实现，待 H800 验证
 分支：`feature/d2-data-pipeline`　关联：`docs/plan.md` §3.2–§3.6、§8.4、§9；`reports/data_audit.md`；`docs/decisions.md`
 
 ## 1. 背景与问题
@@ -173,14 +173,40 @@ train = week 00–23，val = week 24，test = week 25。week 00–01 只作历�
 
 ## 8. 实现状态与验证记录
 
-- [ ] 设计文档
-- [ ] 测试
-- [ ] `build_events.py`
-- [ ] `labels.py`
-- [ ] `splits.py`
-- [ ] `gpu_store.py` + 采样器
-- [ ] 小样本端到端
+- [x] 设计文档
+- [x] 测试（22 个，`tests/test_data_pipeline.py`）
+- [x] `config.py`、`splits.py`、`build_events.py`、`labels.py`、`gpu_store.py`
+- [x] 小样本端到端（week 00–02，真实数据）
 - [ ] H800 全量与吞吐
+
+**本地验证**（MacBook Pro，32 GB，无 CUDA）
+
+`make test`：34 个测试通过，1.5 s。`make lint`：干净。
+
+小样本端到端 `week 00–02`，`uv run python -I` 跑 `build_events` → `labels` → `EventStore.sample`：
+
+| 项 | 实测 | 与 D1 对账 |
+|---|---|---|
+| `rows_total` | 38,918,559 | D1 三周行数之和 9,904,298 + 14,426,873 + 14,587,388 = 38,918,559，**完全一致** |
+| `rows_feed` | 21,605,843（55.5%） | D1 全 25 周的 feed 占比 50.84%，前三周偏高，合理 |
+| `users` | 91,726 | D1 的按周用户数 80,762 / 84,057 / 84,485，三周并集量级相符 |
+| `items` | 2,242,616 | 同上 |
+| `requests` | 4,421,129，其中短请求 192,798（4.4%） | 新增口径，D1 无对应项 |
+| `q` 缺失（feed 内） | 6,584,489（30.5%） | week_00 的 feed 行没有任何更早的周，必然缺失；余下约 120 万是 `min_history` 不足 |
+| `censored` | 34,116 | D1 的 timespent=255 是 feed 内 0.0404%，本项统计全版面，口径不同，量级相符 |
+| `is_pos` / `is_sft_target` | 4,526,433 / 8,038,940 | 有 q 的 feed 行 1502 万里 53.5% 达到 q≥0.5，与分位的构造一致 |
+| 耗时 | `build_events` 约 70 s；`labels` 15.1 s | — |
+| 穿越检查 | 抽 4096 个目标，short 有效位置 81,914、positive 372,191，**穿越 0** | — |
+
+**实现过程中发现并修掉的一个真 bug**：`labels.py` 最初按「相邻同值」给 (user, bucket) 分组，
+但事件流按 (user, week) 排序，同一用户的桶在时间序上是交错的，于是每个组被切成碎片、
+历史严重缺失——小样本上表现为 feed 内 **99.99% 的 q 缺失**。固件原本每个用户只有一个桶，
+完全看不出这个问题。修法是先按 (user, bucket) lexsort 聚齐；固件补了一条跨桶的曝光，
+并新增 `test_quantile_groups_are_gathered_across_buckets` 钉住它。顺带让 `labels` 快了 15 倍
+（225 s → 15.1 s）。
+
+**仍未验证**：全量 25 周的耗时与内存、`gpu_store` 的真实显存占用、采样器 ≥ 5 万样本/s。
+本机 CPU 上 `sample(4096)` 是 0.01 s，但这不能外推到 H800 的结论。
 
 ## 9. 后续风险与待确认
 

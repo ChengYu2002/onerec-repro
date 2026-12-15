@@ -1,3 +1,28 @@
+# VK-LSVD ur0.01 的数据管线配置。字段含义见 docs/d2-data-pipeline.md §4.5。
 subset: ur0.01
+
 # 推荐 feed 的 place ID。依据与取舍见 docs/decisions.md（2026-12-14）。
 feed_place: 0
+
+# 时长桶 b = ⌊log_base(duration + 1e-6)⌋（plan §3.3、§2.4）。
+bucket_log_base: 2
+# 算分位 q 所需的最少历史条数，不足则 q 记缺失（NaN），不当成 0。
+min_history: 5
+# timespent 的 uint8 封顶值；达到它的行按右删失处理（docs/decisions.md 2026-12-15）。
+censor_value: 255
+
+# 标签阈值（plan §3.3）。
+pos_threshold: 0.75
+sft_threshold: 0.5
+
+# context 三通路：static 1 + short 20 + positive 256 = 277 个位置（plan §3.5）。
+# V2 做 context 长度消融时把 ctx_positive 提到 1024。
+ctx_short: 20
+ctx_positive: 256
+
+# 伪 session：同用户 feed 内连续 5 次曝光算一个请求（plan §3.4）。
+request_size: 5
+
+# gpu_store 的 device；H800 上改成 cuda。
+device: cpu
+seed: 20261215
