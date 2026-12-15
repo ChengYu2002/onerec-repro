@@ -77,6 +77,14 @@ D1 已完成：26 周 `ur0.01` 数据、元数据和 embedding 齐全，`place=0
 
 **幂等与可恢复**：按用户 id 取模分 shard 写入临时目录，全部完成后原子 `rename` 到目标目录；已存在且 json 里的输入指纹一致时直接跳过。中断不会留下半份产物。
 
+**入口**：`scripts/build_events.sh`，形状与 `run_audit.sh` 一致（读 `VK_LSVD_DIR`、
+相对路径转绝对、`exec uv run --locked python -m onerec.data.build_events`）。参数只有
+`--config`、`--output`、`--weeks`；`--weeks` 接受 `0-3` / `0,2,5` / `0-1,5`，缺省读全部可读周。
+
+**刻意没有 `--resume`。** 事件流要对全部事件做一次全局排序，没有可续的中间态可言。
+AGENTS.md 不变量 6 针对的是训练脚本；这里用幂等来换：产物先写临时目录再原子 rename，
+中断不留半份，指纹一致时重跑直接复用（实测 0.16 s 返回）。
+
 ### 4.2 `labels.py`
 
 **时长桶**　b = ⌊log2(duration + 1e-6)⌋。D1 实测 duration 范围 5–180，所以 b ∈ {2,…,7}，共 6 个桶——plan §2.4 预估的「约 8 个桶」是按 1–255 算的，实际用不到两端。无 duration 的 item 不分桶，计数后 q 记缺失。
@@ -160,6 +168,8 @@ train = week 00–23，val = week 24，test = week 25。week 00–01 只作历�
 | **用户没有正反馈导致越界** | 先钳到合法下标再 gather；空区间给全零掩码。只在末尾用户身上出现，小样本看不见 | `test_empty_positive_history_is_safe` |
 | **周文件缺失** | 缺周一律报错，默认全扫也不例外。要跑子集就显式传 `weeks`，让「少读哪几周」成为声明而不是意外 | `test_explicit_weeks_must_all_exist`、`test_default_requires_every_expected_week` |
 | **自定义 targets 绕过周隔离** | 调用方自己传的目标池同样校验：下标范围、所属周必须在 `target_weeks(stage)` 内、必须在 feed 内 | `test_custom_targets_must_match_stage`、`test_custom_targets_are_range_checked`、`test_custom_targets_must_be_in_feed` |
+| **入口把测试周敲进 `--weeks`** | `--weeks 0-25` 这类写法由 `splits.assert_week_allowed` 拦下，入口退出码 2，不产出任何目录（不变量 3） | `test_cli_refuses_the_test_week` |
+| **`--output` 路径写不出去** | 在扫描之前就检查并报错。全量是 3.76 亿行的全局排序，打错的路径不该在一小时之后才暴露 | `test_output_is_checked_before_scanning` |
 | **显存检查发生在分配之后** | 用 `estimate_bytes` 在任何张量落到 device 之前算出需求并比较 | `test_capacity_is_checked_before_allocation` |
 | 配置变更后复用旧产物 | 指纹不匹配 → 拒绝复用并提示重建 | json 指纹 |
 
@@ -277,6 +287,23 @@ review 复验 `6ee08a4` 确认四条修复都生效，又指出三处。逐条�
 
 修后真实三周从零重跑：`build_events` 12.3 s、`labels` 15.6 s、train 目标池只含 week 02、
 `required_bytes` 738 MiB、连续采样不同、4096 个目标穿越 0。
+
+**第四轮：全量预处理入口（2026-12-15）**
+
+补 `scripts/build_events.sh` + `python -m onerec.data.build_events`，54 个测试通过。
+实跑时发现一处原先没想到的失败模式：`--output` 打错时，**先把三周真实数据全量扫描排序、
+11.8 s 之后才在 rename 那一步失败**。全量 25 周意味着这个错要等一小时才暴露。
+改成扫描前检查，同一条命令现在 **0.17 s** 返回。
+
+| 实跑（真实数据，`VK_LSVD_DIR=data/vk_lsvd`） | 结果 |
+|---|---|
+| `--weeks 0-1`，新建产物 | 7.6 s，2433 万条事件（feed 1366 万），8.86 万用户 |
+| `--weeks 0-2`，指纹一致 | 0.16 s，复用，不重算 |
+| `--weeks 0-25` | 退出码 2，`week_25 是测试周，只能通过 scripts/final_eval.sh 访问` |
+| `--output /dev/null/nope` | 退出码 2，0.17 s（修前 11.8 s） |
+
+顺带确认：本机 `data/vk_lsvd` 的 26 周文件是齐的，所以默认不带 `--weeks` 就是全量 25 周。
+在这台 Mac 上跑了 5 分钟仍未完成即被中止——**全量预处理不是笔记本的活，是 H800 的活**。
 
 **仍未验证**：全量 25 周的耗时与内存、`gpu_store` 的真实显存占用、采样器 ≥ 5 万样本/s。
 本机 CPU 上 `sample(4096)` 是 0.05 s，但这不能外推到 H800 的结论。
