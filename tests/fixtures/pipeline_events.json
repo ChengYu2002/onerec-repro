@@ -154,6 +154,20 @@
       false,
       false,
       false
+    ],
+    [
+      3,
+      18,
+      0,
+      0,
+      0,
+      3,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
     ]
   ],
   "week_01": [
@@ -233,7 +247,21 @@
       0,
       0,
       0,
-      1,
+      5,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ],
+    [
+      3,
+      19,
+      0,
+      0,
+      0,
+      4,
       false,
       false,
       false,

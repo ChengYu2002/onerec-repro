@@ -73,7 +73,7 @@ D1 已完成：26 周 `ur0.01` 数据、元数据和 embedding 齐全，`place=0
 
 两处 `ASSUMPTION`，plan §3.4 没写明：① **请求不跨周**——一个请求是一次刷新行为，跨周文件把两次会话拼成一个请求没有物理意义；② 每周末尾不足 5 条的那组仍算一个请求，但在 json 里记下这类短请求的比例，D9 用到时可以选择丢弃。两条都会写进 `docs/decisions.md`。
 
-内存估算：376M × (4+1+1+1+1+2+1+4) = **约 5.6 GB**，与 plan §3.1 的估计一致，单卡显存放得下。
+内存估算：376M × (4+1+1+1+1+2+1+4) = **约 5.6 GB**（常驻 device 的实际占用见 §4.4，还要加上 `user_ptr`、`pos_idx`、`targets`，全量约 7 GB），与 plan §3.1 的估计一致，单卡显存放得下。
 
 **幂等与可恢复**：按用户 id 取模分 shard 写入临时目录，全部完成后原子 `rename` 到目标目录；已存在且 json 里的输入指纹一致时直接跳过。中断不会留下半份产物。
 
@@ -107,6 +107,13 @@ train = week 00–23，val = week 24，test = week 25。week 00–01 只作历�
   - **positive**：用 `searchsorted(pos_idx[pos_ptr[u]:pos_ptr[u+1]], target_pos)` 定位，取之前的最近 256 条
   - 合计 277 个位置（§3.5）；不足处 pad 并给 mask
 - 严格不等号：取的是 `< target_pos`，不是 `≤`。这是 `test_no_leakage` 的核心断言。
+- `EventStore(..., stage=...)` **必填**：目标池 = `is_sft_target` ∩ `splits.target_weeks(stage)`。
+  历史周（week 00–01）和验证周都不进训练池。漏传 stage 是 `TypeError`，不是悄悄用全集。
+- 采样流是实例状态，连续 `sample()` 往前推进；`sample(seed=...)` 重置，供测试做确定性单次采样。
+  `state_dict()` / `load_state_dict()` 让采样流随 checkpoint 存取——不变量 6 的 `--resume auto`
+  要求续跑后仍可复现，生成器状态不进 checkpoint 的话，这条只在不中断时成立。
+- `required_bytes()` 把 `user_ptr`、`pos_ptr`、`pos_idx`、`targets` 一并算进去；
+  只按事件数估会偏小，而 §5 承诺报错时给出的是真实数字。
 - 不用 DataLoader；context 构造只有这一处代码。
 
 ### 4.5 配置
@@ -145,6 +152,11 @@ train = week 00–23，val = week 24，test = week 25。week 00–01 只作历�
 | 显存不足 | `gpu_store` 启动时按字段算出所需字节并与可用显存比较，不足则报错给出数字，**不静默降级到 CPU** | 启动日志 |
 | 重复 `(user_id, item_id)` | D1 已实测为 0；仍保留断言，出现即报错而非去重 | 异常信息 |
 | `request_idx` 跨周或跨用户串号 | 测试钉住：请求编号在 (user, week) 内连续、不跨界；非 feed 行恒为 -1 | `test_request_idx_does_not_cross_week` |
+| **目标池越界到不该用的周** | 目标池按 stage 限定在 `target_weeks(stage)`；漏传 stage 直接 `TypeError`，池为空时报错并说明阶段 | `test_target_pool_respects_stage`、`test_stage_must_be_given`、`test_empty_stage_pool_raises` |
+| **连续采样返回同一批样本** | 生成器是实例状态并持续推进；同一种子的独立运行仍能复现整个 batch 序列 | `test_consecutive_samples_differ`、`test_sample_sequence_is_reproducible_from_seed` |
+| **续跑后采样流错位** | 生成器状态随 checkpoint 存取，阶段不一致时拒绝加载 | `test_sampler_state_round_trips` |
+| **用户没有正反馈导致越界** | 先钳到合法下标再 gather；空区间给全零掩码。只在末尾用户身上出现，小样本看不见 | `test_empty_positive_history_is_safe` |
+| **显式指定的周缺失** | 点名的周必须全都在，缺一个就报错；默认全扫时缺周记进 manifest 的 `weeks_missing` | `test_explicit_weeks_must_all_exist` |
 | 配置变更后复用旧产物 | 指纹不匹配 → 拒绝复用并提示重建 | json 指纹 |
 
 ## 6. 验收标准
@@ -205,8 +217,38 @@ train = week 00–23，val = week 24，test = week 25。week 00–01 只作历�
 并新增 `test_quantile_groups_are_gathered_across_buckets` 钉住它。顺带让 `labels` 快了 15 倍
 （225 s → 15.1 s）。
 
+**第二轮：按 code review 修四条（2026-12-15）**
+
+review 指出四处问题，逐条核实后全部成立，已修并补回归测试。43 个测试通过。
+
+| # | 问题 | 复核 | 修法 |
+|---|---|---|---|
+| P1 | 默认目标池混入历史周和验证周 | 属实。真实三周产物里 week_01 贡献 3,925,917 个目标、week_02 贡献 4,113,023 个 | `stage` 必填，池按 `target_weeks(stage)` 限定。修后 train 池只剩 week 02 的 4,113,023 条 |
+| P1 | 连续默认采样返回同一批 | 属实，两次 `sample(8)` 的 target 逐元素相等 | 生成器提升为实例状态；另加 `state_dict` / `load_state_dict` 供 resume |
+| P2 | 空正反馈历史越界 | 代码确实不安全，但在这份产物上不触发（最后一个用户恰好有正反馈）。固件补了一个零正反馈的末尾用户后，旧代码直接 `IndexError` | 先钳到合法下标再 gather |
+| P2 | 缺周静默缩小输入 | 属实，显式请求 `[0,1]` 而只有 week_00 时返回一周、不报错 | 显式给周时缺一个就报错；默认全扫记进 `weeks_missing` |
+
+review 没提、自己补的两条：`required_bytes()` 原先漏算 `user_ptr` / `pos_idx` / `targets`，
+报错时给的数字偏小；以及采样流要进 checkpoint，否则「同一种子可复现」只在不中断时成立，
+而 plan §7 对 H800 的判断是「稳定性存疑」。
+
+**两处固件原本没有判别力**，一并修了：
+
+- `test_target_pool_respects_stage` 初版必然通过——固件的目标恰好都落在合法周里。
+  把 user 2 在 week_01 的一条曝光的 timespent 从 1 改成 5，让它成为历史周里的目标，
+  并在测试里断言「未过滤的池确实含历史周样本」，钉住固件的判别力。
+- `test_quantile_ignores_other_places` 同样什么也没证明：原来三条都是 timespent=1，
+  混不混入 place=1 那条 ts=9 都给 q=0。改后第三条是 feed 内 7/7=1.0、混入则 7/8=0.875。
+
+四条修法都做了反向验证：退回旧实现后 `test_target_pool_respects_stage`、
+`test_consecutive_samples_differ`、`test_empty_positive_history_is_safe`、
+`test_explicit_weeks_must_all_exist` 分别变红。
+
+修后真实三周复跑：train 目标池只含 week 02；`required_bytes` 738 MiB（三周，全量按比例约 7 GB）；
+连续两次采样不再相同；抽 4096 个目标，short 有效 81,917、positive 499,826，**穿越 0**。
+
 **仍未验证**：全量 25 周的耗时与内存、`gpu_store` 的真实显存占用、采样器 ≥ 5 万样本/s。
-本机 CPU 上 `sample(4096)` 是 0.01 s，但这不能外推到 H800 的结论。
+本机 CPU 上 `sample(4096)` 是 0.05 s，但这不能外推到 H800 的结论。
 
 ## 9. 后续风险与待确认
 
