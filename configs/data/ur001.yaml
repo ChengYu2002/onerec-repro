@@ -1,1 +1,3 @@
 subset: ur0.01
+# 推荐 feed 的 place ID。依据与取舍见 docs/decisions.md（2026-12-14）。
+feed_place: 0
