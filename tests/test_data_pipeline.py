@@ -19,7 +19,7 @@ import pytest
 
 from onerec.data.build_events import build_events, load_events
 from onerec.data.config import DataConfig
-from onerec.data.gpu_store import EventStore
+from onerec.data.gpu_store import EventStore, estimate_bytes
 from onerec.data.labels import compute_labels
 from onerec.data.splits import (
     HISTORY_ONLY_WEEKS,
@@ -31,6 +31,8 @@ from onerec.data.splits import (
 
 FIXTURE = Path(__file__).parent / "fixtures" / "pipeline_events.json"
 FEED = 0
+# 固件只铺了这四周。缺周现在一律报错，所以跑子集要显式点名。
+FIXTURE_WEEKS = (0, 1, 2, 3)
 SCHEMA = {
     "user_id": pl.UInt32,
     "item_id": pl.UInt32,
@@ -94,7 +96,9 @@ def dataset(tmp_path):
 
 @pytest.fixture
 def events(dataset, tmp_path, config):
-    build_events(dataset, "ur0.01", tmp_path / "events", config=config)
+    build_events(
+        dataset, "ur0.01", tmp_path / "events", config=config, weeks=FIXTURE_WEEKS
+    )
     return load_events(tmp_path / "events")
 
 
@@ -134,6 +138,7 @@ def test_build_events_preserves_row_order(events):
         30,
         31,
         32,
+        39,
     ]
 
 
@@ -345,8 +350,8 @@ def test_sampling_is_reproducible(events, labels, config):
 def test_rebuild_is_idempotent(dataset, tmp_path, config):
     """重复执行不产生第二份结果，也不在中途留下半成品。"""
     out = tmp_path / "events"
-    first = build_events(dataset, "ur0.01", out, config=config)
-    second = build_events(dataset, "ur0.01", out, config=config)
+    first = build_events(dataset, "ur0.01", out, config=config, weeks=FIXTURE_WEEKS)
+    second = build_events(dataset, "ur0.01", out, config=config, weeks=FIXTURE_WEEKS)
     assert first["fingerprint"] == second["fingerprint"]
     assert second["reused"] is True
     assert not list(out.parent.glob(".events-*")), "临时目录没有清理干净"
@@ -355,17 +360,19 @@ def test_rebuild_is_idempotent(dataset, tmp_path, config):
 def test_config_change_refuses_stale_artifacts(dataset, tmp_path, config):
     """配置变了就不能拿旧产物充数。"""
     out = tmp_path / "events"
-    build_events(dataset, "ur0.01", out, config=config)
+    build_events(dataset, "ur0.01", out, config=config, weeks=FIXTURE_WEEKS)
     changed = DataConfig(feed_place=FEED, min_history=5, request_size=3)
     with pytest.raises(ValueError, match="指纹"):
-        build_events(dataset, "ur0.01", out, config=changed)
+        build_events(dataset, "ur0.01", out, config=changed, weeks=FIXTURE_WEEKS)
 
 
 def test_manifest_reports_what_was_filtered(dataset, tmp_path, config):
     """被过滤、无法分桶的行都要有数字，不允许静默消失。"""
-    manifest = build_events(dataset, "ur0.01", tmp_path / "events", config=config)
-    assert manifest["rows_total"] == 22
-    assert manifest["rows_feed"] == 21
+    manifest = build_events(
+        dataset, "ur0.01", tmp_path / "events", config=config, weeks=FIXTURE_WEEKS
+    )
+    assert manifest["rows_total"] == 27
+    assert manifest["rows_feed"] == 25
     assert manifest["weeks_read"] == ["week_00", "week_01", "week_02", "week_03"]
     assert manifest["short_requests"] >= 1
 
@@ -375,7 +382,9 @@ def test_weeks_argument_limits_what_is_read(dataset, tmp_path, config):
     small = build_events(
         dataset, "ur0.01", tmp_path / "small", config=config, weeks=[0, 1]
     )
-    full = build_events(dataset, "ur0.01", tmp_path / "full", config=config)
+    full = build_events(
+        dataset, "ur0.01", tmp_path / "full", config=config, weeks=FIXTURE_WEEKS
+    )
     assert small["weeks_read"] == ["week_00", "week_01"]
     assert small["rows_total"] < full["rows_total"]
     assert small["fingerprint"] != full["fingerprint"]
@@ -478,8 +487,12 @@ def test_empty_positive_history_is_safe(events, labels, config):
     固件里的 user 3 就是这种用户。
     """
     user_3 = rows_of(events, 3)
-    targets = np.arange(user_3.start, user_3.stop)
-    assert not labels.is_pos[targets].any(), "user 3 要保持零正反馈"
+    assert not labels.is_pos[user_3].any(), "user 3 要保持零正反馈"
+    # user 3 在 week_02 有一条 q=0.6 的合法训练目标：≥ sft 阈值 0.5 成为目标，
+    # 又 < pos 阈值 0.75 所以它自己也不是正反馈。
+    targets = np.flatnonzero(labels.is_sft_target)
+    targets = targets[(targets >= user_3.start) & (targets < user_3.stop)]
+    assert len(targets) == 1
 
     store = EventStore(
         events, labels, config=config, stage="train", device="cpu", targets=targets
@@ -513,3 +526,96 @@ def test_capacity_estimate_covers_every_array(events, labels, config):
         tensor.element_size() * tensor.nelement()
         for tensor in (store.user_ptr, store.pos_idx, store.targets)
     )
+
+
+def test_custom_targets_must_match_stage(events, labels, config):
+    """自定义 targets 也要过周隔离。
+
+    回归测试：stage 原先只过滤自动生成的池，调用方自己传 targets 就能绕过去——
+    train 阶段抽到历史周和验证周，val 阶段抽到训练周。这个口子比默认池那个更隐蔽，
+    因为它看起来像「我知道自己在做什么」的逃生舱；而本文件先前那条空正反馈测试
+    用的正是这个后门。
+    """
+    history = np.flatnonzero(np.isin(events.week, HISTORY_ONLY_WEEKS))
+    with pytest.raises(ValueError, match="week"):
+        EventStore(
+            events,
+            labels,
+            config=config,
+            stage="train",
+            device="cpu",
+            targets=history,
+        )
+
+    train_week = np.flatnonzero(events.week == 2)
+    with pytest.raises(ValueError, match="week"):
+        EventStore(
+            events,
+            labels,
+            config=config,
+            stage="val",
+            device="cpu",
+            targets=train_week,
+        )
+
+
+def test_custom_targets_are_range_checked(events, labels, config):
+    """越界下标要当场报错，而不是等 gather 的时候才炸。"""
+    with pytest.raises(ValueError, match="越界"):
+        EventStore(
+            events,
+            labels,
+            config=config,
+            stage="train",
+            device="cpu",
+            targets=np.array([len(events)]),
+        )
+
+
+def test_custom_targets_must_be_in_feed(events, labels, config):
+    """目标必须在 feed 内——非 feed 的曝光不是推荐系统要预测的东西。"""
+    # 要挑落在合法训练周里的那条，否则先撞上周检查、测不到 place 这一关
+    off_feed = np.flatnonzero((events.place != FEED) & (events.week == 2))
+    assert len(off_feed)
+    with pytest.raises(ValueError, match="place"):
+        EventStore(
+            events,
+            labels,
+            config=config,
+            stage="train",
+            device="cpu",
+            targets=off_feed,
+        )
+
+
+def test_capacity_is_checked_before_allocation(events, labels, config, monkeypatch):
+    """显存检查必须发生在任何张量落到 device 之前，且估算值要和实际占用一致。
+
+    回归测试：原先检查发生在 11 个张量都 to(device) 之后——不足时先触发的是 OOM，
+    刚好装得下时又会拿「总需求」和「分配后的剩余」比较而误报。这里用探针记录
+    检查发生时有没有张量已经分配出来。
+    """
+    seen = {}
+    original = EventStore._check_capacity
+
+    def spy(self, required):
+        seen["required"] = required
+        seen["already_allocated"] = hasattr(self, "user_ptr")
+        return original(self, required)
+
+    monkeypatch.setattr(EventStore, "_check_capacity", spy)
+    store = EventStore(events, labels, config=config, stage="train", device="cpu")
+
+    assert seen["already_allocated"] is False, "检查时已经有张量分配出来了"
+    assert seen["required"] == store.required_bytes()
+    assert seen["required"] == estimate_bytes(events, labels, store.targets.numpy())
+
+
+def test_default_requires_every_expected_week(dataset, tmp_path, config):
+    """默认全扫时缺周也要报错，不能产出一份历史不完整却能加载的产物。
+
+    回归测试：原先默认调用只把缺的周记进 manifest 的 weeks_missing 就继续了，
+    云机下载不全时会悄悄生成这种产物。固件只有四周，所以默认调用必然命中。
+    """
+    with pytest.raises(ValueError, match="week_04"):
+        build_events(dataset, "ur0.01", tmp_path / "out", config=config)

@@ -19,6 +19,55 @@ from onerec.data.splits import target_weeks
 BYTES_PER_EVENT = 4 + 1 + 1 + 1 + 1 + 4 + 4  # item/ts/flags/place/week/request/q
 
 
+def estimate_bytes(events, labels, targets):
+    """分配之前估算常驻 device 的字节数，纯 numpy，不碰 device。
+
+    按事件数估算会漏掉三个随规模增长的数组：user_ptr（按原始 user_id 索引，
+    全量约 80 MB）、pos_idx 和 targets（都是 int64）。设计文档 §5 承诺报错时
+    给出数字，那个数字就不能是偏小的。
+    """
+    pointers = events.user_ptr.nbytes * 2  # user_ptr 与等长的 pos_ptr
+    return (
+        len(events) * BYTES_PER_EVENT
+        + pointers
+        + int(labels.is_pos.sum()) * 8
+        + len(targets) * 8
+    )
+
+
+def check_targets(targets, events, stage, allowed, config):
+    """校验调用方自己给的目标池。
+
+    stage 只过滤自动生成的池，自定义 targets 原先直接绕过周隔离——
+    train 阶段能抽到历史周和验证周，val 阶段能抽到训练周。这个口子比默认池
+    那个更隐蔽，因为它看起来像是「我知道自己在做什么」的逃生舱。
+    """
+    targets = np.asarray(targets)
+    if targets.ndim != 1 or not np.issubdtype(targets.dtype, np.integer):
+        raise ValueError("targets 必须是一维整数下标数组")
+    if len(targets) and (targets.min() < 0 or targets.max() >= len(events)):
+        raise ValueError(
+            f"targets 下标越界：合法范围 0–{len(events) - 1}，"
+            f"收到 {int(targets.min())}–{int(targets.max())}"
+        )
+    weeks = events.week[targets]
+    outside = np.unique(weeks[~np.isin(weeks, allowed)])
+    if len(outside):
+        raise ValueError(
+            f"阶段 {stage!r} 的目标只能落在 week {allowed} 内，"
+            f"但 targets 里有 week {outside.tolist()}"
+        )
+    off_feed = np.unique(
+        events.place[targets][events.place[targets] != config.feed_place]
+    )
+    if len(off_feed):
+        raise ValueError(
+            f"目标必须在 feed（place={config.feed_place}）内，"
+            f"但 targets 里有 place {off_feed.tolist()}"
+        )
+    return targets
+
+
 class EventStore:
     """事件流 + 标签的 device 常驻副本。
 
@@ -44,15 +93,19 @@ class EventStore:
             in_stage = np.isin(
                 events.week, np.asarray(allowed, dtype=events.week.dtype)
             )
-            in_stage = np.isin(
-                events.week, np.asarray(allowed, dtype=events.week.dtype)
-            )
             targets = np.flatnonzero(labels.is_sft_target & in_stage)
+        else:
+            targets = check_targets(targets, events, stage, allowed, config)
         if len(targets) == 0:
             raise ValueError(
                 f"阶段 {stage!r} 没有可用的目标样本：目标周 {allowed} 内没有"
                 "命中 sft_threshold 的曝光，检查周范围与 q 的缺失率"
             )
+
+        # 显存检查必须在分配之前：等 11 个张量都 to(device) 完再比较，
+        # 不足时先触发的是 OOM，而刚好装得下时又会拿「总需求」和「分配后的剩余」
+        # 比较而误报。所以先用 CPU 端数组估算。
+        self._check_capacity(estimate_bytes(events, labels, targets))
 
         to = self._to
         self.user_ptr = to(events.user_ptr, torch.int64)
@@ -71,7 +124,6 @@ class EventStore:
         self.pos_idx = to(pos_idx, torch.int64)
         self.pos_ptr = to(np.searchsorted(pos_idx, events.user_ptr), torch.int64)
 
-        self._check_capacity()
         # 采样流是实例状态：连续 sample() 必须往前推进，否则每次拿到的是同一批。
         self.generator = torch.Generator(device=self.device)
         self.generator.manual_seed(config.seed)
@@ -82,22 +134,19 @@ class EventStore:
         )
 
     def required_bytes(self):
-        """常驻 device 的全部张量字节数。
+        """已分配张量的实际字节数，用于诊断与对账。
 
-        按事件数估算会漏掉三个随规模增长的数组：user_ptr（按原始 user_id 索引，
-        全量约 80 MB）、pos_idx 和 targets（都是 int64）。设计文档 §5 承诺
-        报错时给出数字，那个数字就不能是偏小的。
+        构造时用的是 `estimate_bytes`，它在分配之前就能算出同一个数字。
         """
         return len(self.events) * BYTES_PER_EVENT + sum(
             tensor.element_size() * tensor.nelement()
             for tensor in (self.user_ptr, self.pos_ptr, self.pos_idx, self.targets)
         )
 
-    def _check_capacity(self):
+    def _check_capacity(self, required):
         """显存不足时报错并给出数字，不静默降级到 CPU（设计文档 §5）。"""
         if self.device.type != "cuda":
             return
-        required = self.required_bytes()
         free, _ = torch.cuda.mem_get_info(self.device)
         if required > free:
             raise RuntimeError(

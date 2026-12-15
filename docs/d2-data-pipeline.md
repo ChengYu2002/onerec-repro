@@ -112,8 +112,10 @@ train = week 00–23，val = week 24，test = week 25。week 00–01 只作历�
 - 采样流是实例状态，连续 `sample()` 往前推进；`sample(seed=...)` 重置，供测试做确定性单次采样。
   `state_dict()` / `load_state_dict()` 让采样流随 checkpoint 存取——不变量 6 的 `--resume auto`
   要求续跑后仍可复现，生成器状态不进 checkpoint 的话，这条只在不中断时成立。
-- `required_bytes()` 把 `user_ptr`、`pos_ptr`、`pos_idx`、`targets` 一并算进去；
-  只按事件数估会偏小，而 §5 承诺报错时给出的是真实数字。
+- `estimate_bytes()` 在分配之前算出常驻字节数（纯 numpy），`required_bytes()` 报告分配后的
+  实际占用，两者必须相等。只按事件数估会偏小，而 §5 承诺报错时给出的是真实数字。
+- `targets` 可以由调用方自己给，但同样要过 `check_targets`：下标范围、所属周、是否在 feed 内。
+  只校验自动生成的池等于留了一个逃生舱，而逃生舱正是最容易被当成「我知道自己在做什么」的地方。
 - 不用 DataLoader；context 构造只有这一处代码。
 
 ### 4.5 配置
@@ -156,7 +158,9 @@ train = week 00–23，val = week 24，test = week 25。week 00–01 只作历�
 | **连续采样返回同一批样本** | 生成器是实例状态并持续推进；同一种子的独立运行仍能复现整个 batch 序列 | `test_consecutive_samples_differ`、`test_sample_sequence_is_reproducible_from_seed` |
 | **续跑后采样流错位** | 生成器状态随 checkpoint 存取，阶段不一致时拒绝加载 | `test_sampler_state_round_trips` |
 | **用户没有正反馈导致越界** | 先钳到合法下标再 gather；空区间给全零掩码。只在末尾用户身上出现，小样本看不见 | `test_empty_positive_history_is_safe` |
-| **显式指定的周缺失** | 点名的周必须全都在，缺一个就报错；默认全扫时缺周记进 manifest 的 `weeks_missing` | `test_explicit_weeks_must_all_exist` |
+| **周文件缺失** | 缺周一律报错，默认全扫也不例外。要跑子集就显式传 `weeks`，让「少读哪几周」成为声明而不是意外 | `test_explicit_weeks_must_all_exist`、`test_default_requires_every_expected_week` |
+| **自定义 targets 绕过周隔离** | 调用方自己传的目标池同样校验：下标范围、所属周必须在 `target_weeks(stage)` 内、必须在 feed 内 | `test_custom_targets_must_match_stage`、`test_custom_targets_are_range_checked`、`test_custom_targets_must_be_in_feed` |
+| **显存检查发生在分配之后** | 用 `estimate_bytes` 在任何张量落到 device 之前算出需求并比较 | `test_capacity_is_checked_before_allocation` |
 | 配置变更后复用旧产物 | 指纹不匹配 → 拒绝复用并提示重建 | json 指纹 |
 
 ## 6. 验收标准
@@ -246,6 +250,33 @@ review 没提、自己补的两条：`required_bytes()` 原先漏算 `user_ptr` 
 
 修后真实三周复跑：train 目标池只含 week 02；`required_bytes` 738 MiB（三周，全量按比例约 7 GB）；
 连续两次采样不再相同；抽 4096 个目标，short 有效 81,917、positive 499,826，**穿越 0**。
+
+**第三轮：复验后的三条（2026-12-15）**
+
+review 复验 `6ee08a4` 确认四条修复都生效，又指出三处。逐条核实后全部成立，已修。48 个测试通过。
+
+| # | 问题 | 复核 | 修法 |
+|---|---|---|---|
+| P1 | 自定义 `targets` 仍能绕过周隔离 | 属实，而且**本文档上一轮新增的 `test_empty_positive_history_is_safe` 用的正是这个后门**——它把 user 3 在 week 00/01 的行当成训练目标传了进去 | 新增 `check_targets`：下标范围、所属周、是否在 feed 内 |
+| P2 | 显存检查发生在分配之后 | 属实，`_check_capacity` 排在 11 个 `to(device)` 之后 | 新增 `estimate_bytes`（纯 numpy），在任何分配之前检查 |
+| P2 | 默认全量预处理缺周时仍继续 | 属实，只放 week_00 时默认调用照常产出，只把 24 周记进 `weeks_missing` | 缺周一律报错；跑子集显式传 `weeks`。`weeks_missing` 字段随之删除 |
+
+顺带清掉一处上一轮重打补丁留下的重复赋值（`in_stage` 被算了两次，无副作用但已在 `6ee08a4` 里）。
+
+为了让「自定义 targets」这条修法不至于把测试逼回后门，固件里的 user 3 改成了
+**week_00 五条（桶 5，timespent 1–5）+ week_02 一条 timespent=3**：那条 q = 3/5 = 0.6，
+≥ `sft_threshold` 0.5 所以是合法训练目标，又 < `pos_threshold` 0.75 且无显式反馈，
+所以 user 3 始终零正反馈——空正反馈通路这条路仍然测得到，但走的是正门。
+另外补了一条落在 week_02 的非 feed 曝光，否则「目标必须在 feed 内」那条会先撞上周检查。
+
+五条新测试都做了反向验证：退回旧实现后 `test_custom_targets_must_match_stage`、
+`test_custom_targets_are_range_checked`、`test_custom_targets_must_be_in_feed`、
+`test_capacity_is_checked_before_allocation`、`test_default_requires_every_expected_week`
+全部变红。显存那条用 monkeypatch 探针记录「检查发生时有没有张量已经分配」，
+而不是只比对字节数——否则它对顺序没有判别力。
+
+修后真实三周从零重跑：`build_events` 12.3 s、`labels` 15.6 s、train 目标池只含 week 02、
+`required_bytes` 738 MiB、连续采样不同、4096 个目标穿越 0。
 
 **仍未验证**：全量 25 周的耗时与内存、`gpu_store` 的真实显存占用、采样器 ≥ 5 万样本/s。
 本机 CPU 上 `sample(4096)` 是 0.05 s，但这不能外推到 H800 的结论。

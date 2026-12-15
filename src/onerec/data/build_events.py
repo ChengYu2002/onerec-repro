@@ -85,13 +85,16 @@ def week_paths(root, subset, weeks=None):
             paths[week] = path
         else:
             missing.append(f"week_{week:02d}")
-    if missing and weeks is not None:
-        # 显式点名的周必须全都在。缺周会让滚动分位用上不完整的历史，
-        # 而预处理照常跑完——迁到云机时这是最容易中的一枪。
+    if missing:
+        # 缺周一律报错，默认全扫也不例外。缺周会让滚动分位用上不完整的历史，
+        # 而预处理照常跑完、产物照常能加载——迁到云机下载不全时这是最容易中的
+        # 一枪。要跑子集就显式给 weeks，让「少读哪几周」成为一个声明而不是意外。
+        scope = "显式指定的周" if weeks is not None else "预期的全部周"
         raise ValueError(
-            f"{base}: 显式指定的周缺失 {missing}，拒绝用不完整的历史产出事件流"
+            f"{base}: {scope}缺失 {missing}，拒绝用不完整的历史产出事件流；"
+            "只跑子集请显式传 weeks"
         )
-    return paths, missing
+    return paths
 
 
 def scan_week(path, week):
@@ -163,7 +166,7 @@ def build_events(root, subset, output, *, config, weeks=None):
     返回 manifest（dict）。中断不会留下半份产物：先写临时目录，再原子 rename。
     """
     output = Path(output)
-    paths, missing = week_paths(root, subset, weeks)
+    paths = week_paths(root, subset, weeks)
     if not paths:
         raise ValueError(f"{root}: 没有可读的周文件")
     expected = fingerprint_inputs(paths, config)
@@ -222,7 +225,6 @@ def build_events(root, subset, output, *, config, weeks=None):
         "config": config.as_dict(),
         "flag_bits": list(FLAG_BITS),
         "weeks_read": [path.stem for path in paths.values()],
-        "weeks_missing": missing,
         "rows_total": len(frame),
         "rows_feed": int(feed.sum()),
         "users": len(arrays["user_id"]),
